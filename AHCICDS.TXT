@@ -1,0 +1,102 @@
+================================================================================
+AHCICDS.SYS DRIVER DOCUMENTATION (SOURCE FILE: ahcicds.asm)
+Author: Stavros957
+================================================================================
+
+Origin:
+The ahcicds.sys driver (source file ahcicds.asm) is derived from ahcicd.asm by
+Rudolph R. Loew (Copyright (c) 2018) and enables SATA/AHCI optical drives
+(CD-ROM / DVD-ROM) under 16-bit real-mode DOS, with or without a UMB/VDS memory
+manager such as JEMM386. The original driver by Rudolph R. Loew (2018) failed
+to read CDs when loaded into upper memory.
+
+Assembling (NASM):
+  nasm -f bin ahcicds.asm -o ahcicds.sys
+
+Loading in CONFIG.SYS:
+  DEVICE=AHCICDS.SYS /D:devname [/C:#] [/L]
+  or into upper memory:
+  DEVICEHIGH=AHCICDS.SYS /D:devname [/C:#] [/L]
+
+Command-line switches:
+  /D:devname   Required device name (up to 8 characters, converted to
+               uppercase), passed to MSCDEX or SHSUCDX.
+  /C:#         Optional AHCI controller index (0-9; defaults to the first).
+  /L           Optional automatic tray lock once a ready disc is detected
+               (via ATAPI PREVENT ALLOW MEDIUM REMOVAL).
+
+--------------------------------------------------------------------------------
+1. WHAT THE DRIVER DOES
+--------------------------------------------------------------------------------
+- Controller detection: Scans the PCI bus (ports 0CF8H / 0CFCH) for SATA AHCI
+  class code (010601H) and reads PCI capability 12H (SATA Index/Data Pair, IDP)
+  to access HBA registers without requiring 32-bit MMIO mapping.
+- Optical drive detection: Checks implemented ports (PI, offset 0CH) and
+  selects up to 6 ports reporting an ATAPI signature (PxSIG = EB140101H) and an
+  active link (PxSSTS.DET = 3).
+- DMA and memory layout: Keeps 1200H bytes (4.5 KB) resident after INIT:
+    * INIT + 0000H .. 07FFH : Internal 2 KB DMA bounce buffer (1 sector).
+    * INIT + 0800H .. 0BFFH : Alignment padding up to 1 KB (1024 bytes).
+    * CLB (1 KB boundary)   : Command List Base (1 KB), shared across ports.
+    * CLB + 0400H           : Received FIS Base (256 B).
+    * CLB + 0500H           : Command Table Base (256 B).
+  When VDS is active (BIOS flag 40:7BH bit 5), locks or allocates a contiguous
+  1200H-byte region via INT 4BH (AX=8103H or AX=8107H).
+- Supported DOS device driver commands:
+    * INIT (0)          : Parses switches, locates controller/ports and DMA.
+    * IOCTL Input (3)   : GETHDR (0), DEVST (6), SECSIZ = 2048 (7), MEDIA (9).
+    * IOCTL Output (12) : Eject (0), Lock/Unlock (1), Close Tray (5).
+    * Open / Close      : Returns success (status 0100H).
+    * Read Long (128)   : Reads 2048-byte sectors via ATAPI READ(10) (28H).
+    * Read Long Prefetch: Returns success (status 0100H).
+
+-----------------------------------------------------------------------------------------------------
+2. DIFFERENCES AND OPTIMIZATIONS OVER THE ORIGINAL ahcicd.asm by Rudolph R. Loew (Copyright (c) 2018)
+-----------------------------------------------------------------------------------------------------
+1. Owned AHCI structures below 1 MB instead of BIOS addresses:
+   The original code reused PxCLB/CTBA addresses left by the BIOS and accessed
+   them with SHR EDX,4 (real-mode segment), which failed when they resided
+   above 1 MB. ahcicds.asm allocates its own aligned CLB (1 KB), FB (256 B), and
+   CTBA (256 B) structures inside the resident block.
+
+2. Separation of CPU linear and DMA physical addresses (PHYSDELTA):
+   The original driver by Rudolph R. Loew (2018) failed to read CDs when loaded
+   into upper memory. ahcicds.asm computes PHYSDELTA = PBUFF (physical address
+   from VDS) minus CPUBUFF (CPU linear address from CS:INIT), so CPU writes
+   target real-mode memory while PxCLB, PxFB, CTBA, and PRDT.DBA receive true
+   physical addresses, enabling reliable operation under DEVICEHIGH / JEMM386.
+
+3. Shared DMA block and active port caching (LASTPRT):
+   All detected optical ports share a single CLB/FB/CTBA block rather than
+   allocating one per port, lowering resident memory usage. LASTPRT skips
+   redundant PxCLB/PxFB writes on consecutive accesses to the same drive and is
+   cleared after COMRESET.
+
+4. Clean command initialization and port recovery (ZEROMEM, WAITFR, COMRST):
+   Zeros slot 0 of the Command Header (32 B) and the Command Table (256 B)
+   before each command so reserved fields never contain stale bytes. Enables
+   FRE and waits for FR (bit 14) before setting ST (bit 0), and issues a
+   COMRESET via PxSCTL (+2CH) if PxTFD has BSY (bit 7) or DRQ (bit 3) stuck.
+
+5. Bounded polling timeouts and fatal error checks:
+   Replaces unbounded wait loops with timeout counters in STOP, WAITFR, WAITST,
+   WAITEN, and COMRST, and checks PxIS fatal error bits TFES | HBFS | HBDS |
+   IFS (78000000H) to prevent system hangs.
+
+6. Direct unit lookup in SETUP and 18-byte REQUEST SENSE length:
+   SETUP always reads the unit index directly from the request header
+   ([CS:HDROFF]) instead of relying on DS:BX after MEDIA calls. REQSEN requests
+   a full 18-byte sense response (12H, DBC = 11H) instead of 8 bytes.
+
+7. Multi-sector ATAPI READ(10) up to 16 sectors (32 KB):
+   When VDS remapping is not active (PHYSDELTA = 0), the caller buffer is
+   even-aligned, and the transfer stays within a 64 KB boundary, READLP DMAs up
+   to 16 sectors (32 KB) directly into the caller buffer without copying. On
+   error or under VDS, it falls back automatically to 1-sector reads through
+   the internal 2 KB bounce buffer.
+
+8. Optional /L switch and IOCTL Output support:
+   Adds /L (PREVENT ALLOW MEDIUM REMOVAL, opcode 1EH) and implements IOCTLO
+   (command code 12) for Eject (0), Lock/Unlock (1), and Close Tray (5 via
+   START STOP UNIT, opcode 1BH), updating DEVST bit 1 so MSCDEX/SHSUCDX reports
+   the current lock state.
